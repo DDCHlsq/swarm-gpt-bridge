@@ -66,6 +66,11 @@ with your workspace path, commit SHA, base ref, test results, and codex_thread_i
 - **Switch the GPT model or effort**: Post on the board (`@backend switch GPT target to sol-fast effort high on the next turn`). Do **not** `kill` and re-`add` the worker, and do **not** call `swarm{action:"model"}` for GPT switches.
 - **AGY wrapper out of quota**: Switch the AGY wrapper itself with `swarm{action:"model", name:"<worker>", model:...}` as normal; its conversation and saved Codex `thread_id` stay intact.
 
+### Triaging GPT Reviews (Prevent Defensive Bloat)
+
+- GPT reviewers lean heavily toward aggressive defensive programming and often mark low-probability edge cases, speculative guardrails, or style nits as `BLOCK` / `P1`.
+- **Judge real blockers vs nits yourself**: only send an author back for findings with a concrete failure path or broken spec. If only nits or over-defensive boilerplate remain, accept and move on rather than chasing a rubber-stamp `APPROVE` (cap review loops at 2 rounds).
+
 ---
 
 ## 3. For the Spawned GPT Proxy Worker
@@ -87,6 +92,7 @@ You are a **thin relay** between the `/swarm` message board and GPT (`codex-brid
      - **Single-commit handoff**: verify `$SHA` resolves in `$AUTHOR_WORKSPACE` and run `review --dir "$AUTHOR_WORKSPACE" --commit "$SHA" --fail-on-block`.
      - **Multi-commit handoff**: resolve `$BASE_REF` to an immutable `$BASE_SHA`, and review a **clean** checkout whose `HEAD` equals `$SHA` (verify `git status --porcelain` is empty and `HEAD == $SHA`, or attach a temporary detached `git worktree` at `$SHA` and remove it after) so uncommitted edits cannot mask defects in the handed-off commit; then run `review --dir "$REVIEW_DIR" --base "$BASE_SHA" --fail-on-block`.
      - Use `resume --thread-id <review-UUID> --dir ... --sandbox read-only --offline --approval-policy never` only for follow-up discussion on that specific review pass.
+     - When relaying review feedback to the board, clearly separate concrete blockers from nits or speculative defensive-programming suggestions so peers don't bloat the codebase chasing paranoia.
 4. **Collision-free prompts & waiting**:
    - Write multi-line prompts with `mktemp /tmp/swarm-gpt-prompt.XXXXXX` (keep `XXXXXX` at the very end so BSD/macOS `mktemp` actually randomizes the filename; never use fixed paths like `/tmp/swarm-backend-prompt.md`), pass `--prompt-file`, and remove the temp file after the call completes.
    - Wait cleanly for `codex-bridge` to finish instead of tight-loop polling (`NotificationTimeoutSeconds: 180` is a good default when backgrounded).
