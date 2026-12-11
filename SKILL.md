@@ -69,7 +69,10 @@ with your workspace path, commit SHA, base ref, test results, and codex_thread_i
 ### Triaging GPT Reviews (Prevent Defensive Bloat)
 
 - GPT reviewers lean heavily toward aggressive defensive programming and often mark low-probability edge cases, speculative guardrails, or style nits as `BLOCK` / `P1`.
-- **Judge real blockers vs nits yourself**: only send an author back for findings with a concrete failure path or broken spec. If only nits or over-defensive boilerplate remain, accept and move on rather than chasing a rubber-stamp `APPROVE` (cap review loops at 2 rounds).
+- **Well-defined review-loop termination (cap = 5 rounds)**:
+  1. **Only nits or over-defensive boilerplate remain** → Accept and move on immediately (even after round 1); never loop just to chase a rubber-stamp `APPROVE`.
+  2. **Real blocker(s) remain (concrete failure path or broken spec), rounds < 5** → Send back to the author with the specific blocker(s) to fix and re-review.
+  3. **Real blocker(s) still unresolved after 5 rounds** → **Stop auto-looping and escalate to the user** with the remaining blocker(s), attempts so far, and decision needed. **Never silently accept or land an unresolved real blocker just because the 5-round cap was hit.**
 
 ---
 
