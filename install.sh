@@ -230,7 +230,9 @@ UNINSTALL_CMD="${UNINSTALL_CMD} --uninstall"
 cat <<EOF
 
 Done!
-- Inside any Antigravity /swarm session, simply mention a GPT/Codex model (e.g. "let the backend worker use 6.2 Astra Fast, reviewer use 6.2 Sol Fast").
+- Inside any Antigravity /swarm session, simply mention a GPT/Codex model (e.g. "use GPT-6.3 Astra Fast with xhigh effort for code review").
+- With ChatGPT login, GPT-6.3 Astra requires Codex CLI 0.177.1+.
+- Check your setup with "${DEST}/scripts/codex-bridge" doctor --worker astra-6.3-fast --effort xhigh
 - This skill activates ONLY inside /swarm and stays dormant in normal chats.
 - To uninstall: ${UNINSTALL_CMD}
 EOF

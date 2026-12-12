@@ -3,7 +3,7 @@ name: swarm-gpt-bridge
 description: >-
   ONLY for an active /swarm session (coordinator or spawned worker). Load this
   skill when the user requests a GPT / Codex model outside swarm's built-in
-  model list (e.g. GPT 6.2 Astra / Sol, Codex) for any swarm worker, or when a
+  model list (e.g. GPT 6.3 Astra, 6.2 Astra / Sol, Codex) for any swarm worker, or when a
   worker's brief tells it to act as a GPT proxy worker via codex-bridge.
   Outside an active /swarm session, DO NOT load or activate this skill.
 disable-slash-command: true
@@ -31,7 +31,7 @@ Lightweight adapter that lets an Antigravity `/swarm` session run external **GPT
 
 ## 2. For the Swarm Coordinator
 
-Use this flow only when the user asks for a model **not** present in `swarm{action:"models"}` (e.g. `6.2 Astra Standard/Fast`, `6.2 Sol Standard/Fast/UltraFast`, `GPT`, `Codex`). If the requested model IS in `swarm{action:"models"}`, use native `swarm{action:"add", model:...}` instead.
+Use this flow only when the user asks for a model **not** present in `swarm{action:"models"}` (e.g. `6.3 Astra Standard/Fast`, `6.2 Astra Standard/Fast`, `6.2 Sol Standard/Fast/UltraFast`, `GPT`, `Codex`). If the requested model IS in `swarm{action:"models"}`, use native `swarm{action:"add", model:...}` instead.
 
 ### Spawning a GPT Proxy Worker
 
@@ -43,16 +43,16 @@ Use this flow only when the user asks for a model **not** present in `swarm{acti
   - Verifiers that must build, edit, or generate artifacts → `workspace:"share"` (or `"branch"`) and mode `work` at the reviewed commit SHA.
 - **`brief`**: Every worker starts fresh. Include all 5 items:
   1. Instruction to load `swarm-gpt-bridge` first and act strictly as a **GPT proxy worker**.
-  2. Exact GPT target: `--worker <preset>` (default `astra-standard` if user only said "GPT/Codex") and `--effort <level>` (default `xhigh`).
+  2. Pass only explicitly requested GPT options (`--worker <preset>`, `--effort <level>`). For generic “GPT/Codex” leave both out so the proxy inherits local settings. Carry any explicit version, speed, and effort through to the brief.
   3. Role mode (`work`, `ask`, or `review`) and authorized sandbox/network policy if non-default.
   4. Scope, ownership, forbidden files, verification/commit expectations, and any `#seq` posts to read.
   5. Exact handoff target: `@verifier` (with author workspace path, commit SHA, and base ref) or `@coordinator [done] ...` on final completion.
 
-**Author brief template:**
+**Example author brief when the user specifies 6.3 Astra Fast XHigh**
 
 ```text
 First load the swarm-gpt-bridge skill and follow it. You are a GPT proxy worker
-backed by codex-bridge (--worker astra-fast --effort xhigh, mode: work).
+backed by codex-bridge (--worker astra-6.3-fast --effort xhigh, mode: work).
 Delegate the implementation to GPT via codex-bridge; do not bypass GPT and
 write the code yourself.
 
@@ -68,9 +68,9 @@ with your workspace path, commit SHA, base ref, test results, and codex_thread_i
 
 ### Triaging GPT Reviews (Prevent Defensive Bloat)
 
-- GPT reviewers lean heavily toward aggressive defensive programming and often mark low-probability edge cases, speculative guardrails, or style nits as `BLOCK` / `P1`.
+- Classify findings by concrete failure path, impact and evidence. A severity tag alone cannot approve a change. Report `UNKNOWN` or `ERROR` for resolution before marking the review as passed.
 - **Well-defined review-loop termination (cap = 5 rounds)**:
-  1. **Only nits or over-defensive boilerplate remain** → Accept and move on immediately (even after round 1); never loop just to chase a rubber-stamp `APPROVE`.
+  1. **PASS with only nits or optional suggestions** → Move on immediately, even after round 1. A disputed blocker goes to the coordinator with supporting evidence. Preserve the original verdict.
   2. **Real blocker(s) remain (concrete failure path or broken spec), rounds < 5** → Send back to the author with the specific blocker(s) to fix and re-review.
   3. **Real blocker(s) still unresolved after 5 rounds** → **Stop auto-looping and escalate to the user** with the remaining blocker(s), attempts so far, and decision needed. **Never silently accept or land an unresolved real blocker just because the 5-round cap was hit.**
 
@@ -90,12 +90,14 @@ You are a **thin relay** between the `/swarm` message board and GPT (`codex-brid
    - **First task (`work` / `ask`)**: Run `codex-bridge work` or `codex-bridge ask` with `--title "swarm:<your-name> <short task>"`. Save the returned `thread_id` alongside your assigned workspace path, sandbox, network, and approval policy. (In sharded groups `<name>-1`..`<name>-k`, each copy tracks its own `thread_id` independently.)
    - **Follow-up `@mentions` (fixes, review feedback, extra questions)**: Run `codex-bridge resume --thread-id <UUID>` and **always explicitly pass your assigned `--dir`, `--sandbox`, `--online`/`--offline`, `--approval-policy`, and `--approvals-reviewer`** so the intended permissions are enforced *before* `turn/start` even on cold resume (Codex may fall back to broader defaults if saved path grants are filtered out). Omit `--worker` and `--effort` unless the coordinator asked to switch GPT model/effort.
    - **Replacement author**: Recover the prior `thread_id` from the board if continuing the same work, verify the prior commit/work exists in your new checkout, and pass `--dir "$PWD"` and the authorized sandbox/approval flags explicitly.
-   - **Diff review (`review`)**: Run a fresh `codex-bridge review` pass per distinct review handoff and record each `thread_id` alongside the reviewed SHA and board `#seq`. Always pass `--fail-on-block`, and check `status == "completed"`, `review_verdict == "PASS"`, and that the reviewed SHA actually matches before approving!
+   - **Diff review (`review`)**: Run a fresh `codex-bridge review` pass per distinct review handoff and record each `thread_id` alongside the reviewed SHA and board `#seq`. Always pass `--fail-on-block`. For an explicitly pinned GPT model, also pass `--strict-model`. Check the exit code, `status == "completed"`, `review_verdict == "PASS"`, and that the reviewed SHA actually matches before approving!
      - When reviewing an author who committed in a `share`/`branch` workspace, **never run `--uncommitted` in your own inherited checkout** (that misses committed changes or inspects the wrong checkout).
      - **Single-commit handoff**: verify `$SHA` resolves in `$AUTHOR_WORKSPACE` and run `review --dir "$AUTHOR_WORKSPACE" --commit "$SHA" --fail-on-block`.
      - **Multi-commit handoff**: resolve `$BASE_REF` to an immutable `$BASE_SHA`, and review a **clean** checkout whose `HEAD` equals `$SHA` (verify `git status --porcelain` is empty and `HEAD == $SHA`, or attach a temporary detached `git worktree` at `$SHA` and remove it after) so uncommitted edits cannot mask defects in the handed-off commit; then run `review --dir "$REVIEW_DIR" --base "$BASE_SHA" --fail-on-block`.
      - Use `resume --thread-id <review-UUID> --dir ... --sandbox read-only --offline --approval-policy never` only for follow-up discussion on that specific review pass.
      - When relaying review feedback to the board, clearly separate concrete blockers from nits or speculative defensive-programming suggestions so peers don't bloat the codebase chasing paranoia.
+   - **Routing evidence**: Use the `CODEX_BRIDGE_META` block to report the requested model, configured model, actual model (keep `unknown` when unreported), effort, speed, any reroutes and fallback reason. If the model mismatches the assignment, report `[blocked]`. A nonzero exit after a write may leave edits. Inspect the same workspace before taking further action.
+   - **Fast fallback**: Only pass `--fallback-standard` with explicit permission to use Standard on the same model. Never retry a submitted turn automatically or switch model families to evade a failure.
 4. **Collision-free prompts & waiting**:
    - Write multi-line prompts with `mktemp /tmp/swarm-gpt-prompt.XXXXXX` (keep `XXXXXX` at the very end so BSD/macOS `mktemp` actually randomizes the filename; never use fixed paths like `/tmp/swarm-backend-prompt.md`), pass `--prompt-file`, and remove the temp file after the call completes.
    - Wait cleanly for `codex-bridge` to finish instead of tight-loop polling (`NotificationTimeoutSeconds: 180` is a good default when backgrounded).
@@ -113,20 +115,24 @@ You are a **thin relay** between the `/swarm` message board and GPT (`codex-brid
 
 | User Request | `--worker` | Model | `service_tier` | Default `--effort` |
 | :--- | :--- | :--- | :--- | :--- |
-| `6.2 Astra Standard` (default) | `astra-standard` | `gpt-6.2-astra` | `default` | `xhigh` |
-| `6.2 Astra Fast` | `astra-fast` | `gpt-6.2-astra` | `fast` (`priority`) | `xhigh` |
+| `6.3 Astra Standard` (default) | `astra-6.3-standard` or `astra-standard` | `gpt-6.3-astra` | `default` | `xhigh` |
+| `6.3 Astra Fast` | `astra-6.3-fast` or `astra-fast` | `gpt-6.3-astra` | `fast` (`priority`) | `xhigh` |
+| `6.2 Astra Standard` | `astra-6.2-standard` | `gpt-6.2-astra` | `default` | `xhigh` |
+| `6.2 Astra Fast` | `astra-6.2-fast` | `gpt-6.2-astra` | `fast` (`priority`) | `xhigh` |
 | `6.2 Sol Standard` | `sol-standard` | `gpt-6.2-sol` | `default` | `xhigh` |
 | `6.2 Sol Fast` | `sol-fast` | `gpt-6.2-sol` | `fast` (`priority`) | `xhigh` |
 | `6.2 Sol UltraFast` | `sol-ultrafast` | `gpt-6.2-sol` | `ultrafast` | `xhigh` |
 | Custom | `<model>:<tier>` | Custom | Custom | `xhigh` |
 
-> `gpt-6.2-astra` does not support `ultrafast` (only `gpt-6.2-sol` does). `--effort` supports `low` / `medium` / `high` / `xhigh` (default) / `max` / `ultra`.
+- For new tasks explicit flags take priority over `CODEX_BRIDGE_WORKER` and `CODEX_BRIDGE_EFFORT`. With neither set, the bridge requests 6.3 Astra Standard at `xhigh`. The literal aliases `astra` and `sol` select 6.3 Astra Fast and 6.2 Sol Standard respectively. Pin both version and speed for reproducible assignments.
+- For GPT-6.3 Astra with ChatGPT login, use Codex CLI 0.177.1+. Check `"$BRIDGE" doctor --worker astra-6.3-fast --effort xhigh` for setup issues. `models` lists visible models, efforts and speeds. `usage` reports available rate-limit windows. These commands return JSON without starting a turn. Keep account diagnostics off the board unless needed.
+- Accepted efforts are `low`, `medium`, `high`, `xhigh`, `max` and `ultra`. Availability varies by model and account. An unconfirmed speed or unknown runtime model must stay unconfirmed in reports.
 
 ### Defaults & Commands
 
 - `work`: `workspaceWrite` sandbox, network enabled (`--offline` to disable), `approvalPolicy: on-request`, `approvalsReviewer: auto_review` (Guardian).
 - `ask`: read-only sandbox, network enabled (`--offline` to disable).
-- `review`: read-only offline diff review (automatically aligns `review_model` with `--worker`; use `--fail-on-block` so `BLOCK` / `UNKNOWN` / `ERROR` return exit code `2`).
+- `review` runs a read-only offline diff review with `review_model` aligned to the requested worker. With `--fail-on-block`, completed `BLOCK` or `UNKNOWN` reviews exit 2. Execution failures exit 1. A `[P2]` or `[P3]` tag alone leaves the verdict `UNKNOWN`.
 - `resume`: preserves model/tier/effort unless overridden with `--worker` / `--effort`; always pass `--dir`, `--sandbox`, `--online`/`--offline`, `--approval-policy`, and `--approvals-reviewer` explicitly so cold resume enforces exact permissions before `turn/start`.
 - All threads send `threadSource="user"` with `[AGY·查/写/审]` prefixes so they appear in Codex Desktop and usage analytics cleanly.
 
@@ -138,14 +144,13 @@ cat <<'EOF' > "$PROMPT_FILE"
 <self-contained task prompt>
 EOF
 "$BRIDGE" work \
-  --worker astra-fast --effort xhigh \
+  --worker astra-6.3-fast --effort xhigh \
   --dir "$PWD" \
   --title "swarm:backend 实现鉴权接口" \
   --prompt-file "$PROMPT_FILE"
 
 # 2) Read-only research / investigation
 "$BRIDGE" ask \
-  --worker astra-standard --effort xhigh \
   --dir "$PWD" \
   --title "swarm:researcher 梳理事件队列" \
   --prompt-file "$PROMPT_FILE"
@@ -153,27 +158,28 @@ EOF
 # 3) Follow-up turn on the SAME Codex thread (omit --worker/--effort unless switching)
 # Re-assert --dir, sandbox, network, and approval flags so cold resume enforces them before turn/start
 "$BRIDGE" resume \
-  --thread-id <UUID> \
+  --thread-id "$THREAD_ID" \
   --dir "$PWD" \
   --sandbox workspace-write --online \
   --approval-policy on-request --approvals-reviewer auto_review \
   --prompt-file "$PROMPT_FILE"
 
 # 4) Verifier reviewing an author's single committed change in the author's workspace
-git -C "$AUTHOR_WORKSPACE" rev-parse --verify "${SHA}^{commit}"
+SHA="$(git -C "$AUTHOR_WORKSPACE" rev-parse --verify "${SHA}^{commit}")" || exit 1
 "$BRIDGE" review \
-  --worker sol-fast --effort xhigh \
+  --worker astra-6.3-fast --effort xhigh --strict-model \
   --dir "$AUTHOR_WORKSPACE" \
   --commit "$SHA" \
   --fail-on-block \
   --title "swarm:reviewer 审查鉴权改动"
 
 # 4b) Multi-commit review on a clean checkout pinned to $SHA against immutable $BASE_SHA
-BASE_SHA="$(git -C "$AUTHOR_WORKSPACE" rev-parse --verify "${BASE_REF}^{commit}")"
-HEAD_SHA="$(git -C "$AUTHOR_WORKSPACE" rev-parse --verify HEAD)"
-test "$HEAD_SHA" = "$SHA" && test -z "$(git -C "$AUTHOR_WORKSPACE" status --porcelain)"
+BASE_SHA="$(git -C "$AUTHOR_WORKSPACE" rev-parse --verify "${BASE_REF}^{commit}")" || exit 1
+HEAD_SHA="$(git -C "$AUTHOR_WORKSPACE" rev-parse --verify HEAD)" || exit 1
+DIRTY="$(git -C "$AUTHOR_WORKSPACE" status --porcelain)" || exit 1
+test "$HEAD_SHA" = "$SHA" && test -z "$DIRTY" || exit 1
 "$BRIDGE" review \
-  --worker sol-fast --effort xhigh \
+  --worker astra-6.3-fast --effort xhigh --strict-model \
   --dir "$AUTHOR_WORKSPACE" \
   --base "$BASE_SHA" \
   --fail-on-block \
@@ -181,5 +187,5 @@ test "$HEAD_SHA" = "$SHA" && test -z "$(git -C "$AUTHOR_WORKSPACE" status --porc
 
 # 5) Recover thread history after compaction or worker replacement
 "$BRIDGE" list --dir "$PWD" --only-agy --limit 20
-"$BRIDGE" show --thread-id <UUID> --full
+"$BRIDGE" show --thread-id "$THREAD_ID" --full
 ```

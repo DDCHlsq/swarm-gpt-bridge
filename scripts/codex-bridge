@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import datetime
 import errno
 import json
@@ -40,20 +41,29 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Supported presets aligned with codex-cli 0.172.0 model catalog:
-# gpt-6.2-astra supports standard ("default") and fast ("fast" -> priority).
-# gpt-6.2-sol supports standard ("default"), fast ("fast" -> priority), and "ultrafast".
+VERSION = "0.5.0"
+# Presets express requests. The local Codex catalog determines availability.
 PRESETS: dict[str, tuple[str, str]] = {
-    "astra-standard": ("gpt-6.2-astra", "default"),
-    "astra-fast": ("gpt-6.2-astra", "fast"),
+    "astra-6.3-standard": ("gpt-6.3-astra", "default"),
+    "astra-6.3-fast": ("gpt-6.3-astra", "fast"),
+    "astra-6.2-standard": ("gpt-6.2-astra", "default"),
+    "astra-6.2-fast": ("gpt-6.2-astra", "fast"),
     "sol-standard": ("gpt-6.2-sol", "default"),
     "sol-fast": ("gpt-6.2-sol", "fast"),
     "sol-ultrafast": ("gpt-6.2-sol", "ultrafast"),
 }
 
 ALIASES: dict[str, str] = {
-    "6.2 astra standard": "astra-standard",
-    "6.2 astra fast": "astra-fast",
+    "astra-standard": "astra-6.3-standard",
+    "astra-fast": "astra-6.3-fast",
+    "astra": "astra-6.3-fast",
+    "astra standard": "astra-6.3-standard",
+    "astra fast": "astra-6.3-fast",
+    "6.3 astra standard": "astra-6.3-standard",
+    "6.3 astra fast": "astra-6.3-fast",
+    "6.2 astra standard": "astra-6.2-standard",
+    "6.2 astra fast": "astra-6.2-fast",
+    "sol": "sol-standard",
     "6.2 sol standard": "sol-standard",
     "6.2 sol fast": "sol-fast",
     "6.2 sol ultrafast": "sol-ultrafast",
@@ -77,7 +87,8 @@ APPROVAL_METHODS = {
 
 
 def resolve_worker(raw: str) -> tuple[str, str, str]:
-    key = raw.strip().lower()
+    key = " ".join(raw.lower().split())
+    key = re.sub(r"^gpt[ -]?(?=6\.)", "", key)
     key = ALIASES.get(key, key)
     if key in PRESETS:
         model, tier = PRESETS[key]
@@ -92,7 +103,7 @@ def resolve_worker(raw: str) -> tuple[str, str, str]:
     valid = ", ".join(PRESETS.keys())
     raise SystemExit(
         f"Invalid --worker '{raw}'. Use a preset ({valid}) or custom 'model:service_tier'. "
-        "(Note: gpt-6.2-astra does not support ultrafast.)"
+        "Check available models with 'codex-bridge models'."
     )
 
 
@@ -424,6 +435,13 @@ def build_approval_response(
     return {"decision": decision}
 
 
+class RpcError(RuntimeError):
+    def __init__(self, method: str, error: Any) -> None:
+        super().__init__(f"RPC error in {method}: {error}")
+        self.method = method
+        self.details = error if isinstance(error, dict) else {}
+
+
 class AppServerClient:
     """Short-lived stdio JSON-RPC v2 client for `codex app-server --stdio`."""
 
@@ -641,7 +659,7 @@ class AppServerClient:
                 "clientInfo": {
                     "name": "codex-bridge",
                     "title": "AGY Codex Bridge",
-                    "version": "0.4.0",
+                    "version": VERSION,
                 }
             },
         )
@@ -661,7 +679,7 @@ class AppServerClient:
             msg = self._read_next_json(deadline=deadline)
             if msg.get("id") == rid and ("result" in msg or "error" in msg):
                 if "error" in msg:
-                    raise RuntimeError(f"RPC error in {method}: {msg['error']}")
+                    raise RpcError(method, msg["error"])
                 return msg.get("result") or {}
             if "id" in msg and "method" in msg:
                 self._handle_server_request(msg)
@@ -682,6 +700,8 @@ class AppServerClient:
         turn_status = "unknown"
         turn_error: Any = None
         completed_turn_id: str | None = None
+        reroutes: list[dict[str, Any]] = []
+        turn_fields: dict[str, str] = {}
 
         def matches_scope(params: dict[str, Any]) -> bool:
             ev_tid = params.get("threadId") or (params.get("turn") or {}).get("threadId")
@@ -709,7 +729,12 @@ class AppServerClient:
             if not matches_scope(params):
                 continue
 
-            if method == "item/completed":
+            if method == "model/rerouted":
+                # Other turns may have queued events before the start RPC returned.
+                if (target_turn_id and params.get("threadId") == thread_id
+                        and params.get("turnId") == target_turn_id and params.get("toModel")):
+                    reroutes.append({k: params.get(k) for k in ("fromModel", "toModel", "reason")})
+            elif method == "item/completed":
                 item = params.get("item") or {}
                 itype = item.get("type")
                 if itype == "exitedReviewMode" and isinstance(item.get("review"), str):
@@ -734,6 +759,7 @@ class AppServerClient:
                     break
             elif method == "turn/completed":
                 turn = params.get("turn") or {}
+                turn_fields = {k: turn[k] for k in ("model", "serviceTier", "reasoningEffort") if turn.get(k)}
                 completed_turn_id = turn.get("id")
                 turn_status = turn.get("status", "completed")
                 turn_error = turn.get("error")
@@ -770,7 +796,149 @@ class AppServerClient:
             "error": turn_error,
             "text": text,
             "usage": usage,
+            "reroutes": reroutes,
+            "turn_fields": turn_fields,
         }
+
+
+def list_models(client: AppServerClient) -> list[dict[str, Any]]:
+    """Read all visible pages, keeping only model and capability fields."""
+    models = []
+    seen: set[str] = set()
+    params: dict[str, Any] = {"limit": 100, "includeHidden": False}
+    while True:
+        page = client.call("model/list", params)
+        for item in page["data"]:
+            if item.get("hidden"):
+                continue
+            tiers = [t["id"] for t in item.get("serviceTiers") or [] if t.get("id")]
+            if not tiers:
+                tiers = item.get("additionalSpeedTiers") or []
+            efforts = [e["reasoningEffort"] for e in item.get("supportedReasoningEfforts") or []]
+            models.append({
+                "id": item.get("id"), "model": item.get("model") or item["id"],
+                "display_name": item.get("displayName"),
+                "efforts": efforts, "default_effort": item.get("defaultReasoningEffort"),
+                "service_tiers": tiers, "default_service_tier": item.get("defaultServiceTier"),
+            })
+        cursor = page.get("nextCursor")
+        if not cursor:
+            return models
+        if cursor in seen or len(seen) >= 100:
+            raise ValueError("Invalid model/list pagination")
+        seen.add(cursor)
+        params["cursor"] = cursor
+
+
+def usage_windows(client: AppServerClient) -> list[dict[str, Any]]:
+    result = client.call("account/rateLimits/read")
+    limits = result.get("rateLimitsByLimitId") or {}
+    if not limits and result.get("rateLimits"):
+        primary = result["rateLimits"]
+        limits = {primary.get("limitId") or "codex": primary}
+    windows = []
+    for limit_id, snapshot in limits.items():
+        for name in ("primary", "secondary"):
+            window = snapshot.get(name)
+            if not window:
+                continue
+            used = window.get("usedPercent")
+            reset = window.get("resetsAt")
+            windows.append({
+                "limit_id": limit_id, "window": name,
+                "minutes": window.get("windowDurationMins"), "used_percent": used,
+                "remaining_percent": max(0, 100 - used) if used is not None else None,
+                "resets_at": datetime.datetime.fromtimestamp(reset, datetime.timezone.utc).isoformat()
+                if reset is not None else None,
+            })
+    return windows
+
+
+def codex_version(binary: str, timeout: int) -> str | None:
+    try:
+        proc = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=timeout)
+        match = re.search(r"\b\d+\.\d+\.\d+(?:-[\w.-]+)?", proc.stdout)
+        return match.group() if match and proc.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def check_catalog(report: dict[str, Any], models: list[dict[str, Any]]) -> None:
+    model = report["requested_model"]
+    entry = next((m for m in models if model in (m["model"], m["id"])), None)
+    report["model_listed"] = entry is not None
+    if not entry:
+        report["errors"].append("Requested model is absent from the visible Codex catalog.")
+        return
+    report["capabilities"] = entry
+    if entry["efforts"]:
+        report["effort_listed"] = report["requested_effort"] in entry["efforts"]
+        if not report["effort_listed"]:
+            report["errors"].append("Requested effort is absent from the model's supported efforts.")
+    tier = report["requested_service_tier"]
+    # Speed catalogs may only enumerate optional tiers. Missing data is not a rejection.
+    tiers = set(entry["service_tiers"])
+    if entry["default_service_tier"]:
+        tiers.add(entry["default_service_tier"])
+    if tier in tiers or (tier in ("fast", "priority") and tiers.intersection({"fast", "priority"})):
+        report["service_tier_listed"] = True
+    elif tier != "default":
+        report["service_tier_listed"] = False if tiers else None
+        report["warnings"].append("Requested speed is unconfirmed. Catalog data does not guarantee access.")
+
+
+def diagnostics(args: argparse.Namespace) -> int:
+    # Don't print raw account, billing, RPC errors, or server stderr.
+    report: dict[str, Any] = {"bridge_version": VERSION, "errors": [], "warnings": []}
+    doctor = args.command == "doctor"
+    if doctor:
+        _, model, tier = resolve_worker(args.worker)
+        report.update(app_server=False, requested_model=model, requested_effort=args.effort,
+                      requested_service_tier=tier, model_listed=None, effort_listed=None,
+                      service_tier_listed=None, login_type=None, plan=None)
+    try:
+        binary = find_codex()
+    except SystemExit:
+        report["errors"].append("Codex CLI not found. Install it or check PATH.")
+    else:
+        if doctor:
+            report["codex_version"] = codex_version(binary, args.rpc_timeout)
+        try:
+            with AppServerClient(binary, rpc_timeout=args.rpc_timeout, stdin_consumed=True) as client:
+                if doctor:
+                    report["app_server"] = True
+                    try:
+                        info = client.call("account/read", {"refreshToken": False})
+                        account = info.get("account") or {}
+                        report.update(login_type=account.get("type"), plan=account.get("planType"))
+                        if not account and info.get("requiresOpenaiAuth", True):
+                            report["errors"].append("No Codex login found. Run codex login.")
+                    except RpcError:
+                        report["errors"].append("Could not check login via account/read.")
+                    version = report["codex_version"]
+                    if report["login_type"] == "chatgpt" and model == "gpt-6.3-astra":
+                        if not version:
+                            report["warnings"].append("Could not check Codex CLI version.")
+                        elif (tuple(map(int, version.split("-")[0].split("."))) < (0, 177, 1)
+                              or version.startswith("0.177.1-")):
+                            report["errors"].append("ChatGPT login requires Codex CLI 0.177.1+ for GPT-6.3 Astra.")
+                if args.command == "usage":
+                    report["windows"] = usage_windows(client)
+                    if not report["windows"]:
+                        report["warnings"].append("No rate-limit windows were reported for this account.")
+                elif doctor:
+                    check_catalog(report, list_models(client))
+                else:
+                    report["models"] = list_models(client)
+        except RpcError as exc:
+            report["errors"].append(f"{exc.method} unavailable. Check Codex CLI version and login.")
+        except TimeoutError:
+            report["errors"].append("Codex app-server timed out.")
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            report["errors"].append("Codex app-server failed or returned an unexpected response.")
+    report["ok"] = not report["errors"]
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["ok"] else 1
 
 
 def detect_review_verdict(text: str, custom_prompt: bool = False) -> str:
@@ -785,11 +953,17 @@ def detect_review_verdict(text: str, custom_prompt: bool = False) -> str:
     for norm in lines:
         if re.match(r"(?i)^(?:结论|verdict)\s*[:：]\s*(?:BLOCK|FAIL|REJECT|REQUEST[_ -]?CHANGES)\b", norm):
             return "BLOCK"
-        if re.match(r"(?i)^(?:BLOCK|FAIL|REJECT|REQUEST[_ -]?CHANGES)$", norm):
+        if re.match(r"(?i)^(?:BLOCK|FAIL|REJECT|REQUEST[_ -]?CHANGES)(?:$|[:：.!])", norm):
             return "BLOCK"
-    if re.search(r"\[P[01]\]", cleaned):
+    if re.search(r"(?i)\[P[01]\]", cleaned):
         return "BLOCK"
-    if re.search(r"(?i)\b(?:not approved|do not approve|do not merge|changes requested)\b", cleaned):
+    if re.search(
+        r"(?i)\b(?:not approved|changes requested|(?:(?:do|would|should|can|must)(?: not|n't)|cannot) "
+        r"(?:recommend (?:merging|approving)|approve|merge)|"
+        r"(?:patch|change|implementation) (?:is |looks )?(?:incorrect|not correct))\b"
+        r"|不(?:建议|应|要|能|可)合并|拒绝合并|审查未通过|结论[：:]\s*不通过",
+        cleaned.replace("’", "'"),
+    ):
         return "BLOCK"
 
     # 2. Detect explicit inability / failure to perform the review (must never look green).
@@ -801,25 +975,28 @@ def detect_review_verdict(text: str, custom_prompt: bool = False) -> str:
         r"not a git repository|no commits? to review|nothing to review"
         r")\b"
     )
-    if inconclusive_re.search(cleaned):
+    if inconclusive_re.search(cleaned) or any(
+        re.match(r"(?i)^(?:(?:结论|verdict)\s*[:：]\s*)?(?:UNKNOWN|ERROR|INCONCLUSIVE)\b", line)
+        for line in lines
+    ):
         return "UNKNOWN"
 
     # 3. Explicit pass / clean-review signals (never match unanchored "approved").
     for norm in lines:
-        if re.match(r"(?i)^(?:结论|verdict)\s*[:：]\s*(?:PASS|APPROVE|APPROVED|LGTM)\b", norm):
+        if re.fullmatch(r"(?i)(?:结论|verdict)\s*[:：]\s*(?:PASS|APPROVE|APPROVED|LGTM)[.!。]?", norm):
             return "PASS"
         if re.match(r"(?i)^(?:PASS|APPROVE|APPROVED|LGTM)$", norm):
             return "PASS"
-    if not custom_prompt:
+    if not custom_prompt and not re.search(r"(?i)\[P[23]\]|\b(?:but|however|unless|except)\b|但是|然而", cleaned):
         clean_re = re.compile(
             r"(?i)(?:"
             r"\bno (?:major |blocking |critical |substantive )?(?:issues|bugs|defects|problems|findings)\b|"
             r"\bdid(?:n't| not) find any (?:major |blocking |critical )?(?:issues|bugs|problems)\b|"
-            r"\blooks good\b|\blgtm\b|"
+            r"^(?:looks good|lgtm|(?:the )?patch is correct)[.!]?$|"
             r"未发现(?:阻塞性|重大|明显)?问题|无阻塞(?:性)?问题|整体通过"
             r")"
         )
-        if clean_re.search(cleaned) or re.search(r"\[P[23]\]", cleaned):
+        if clean_re.search(cleaned):
             return "PASS"
 
     return "UNKNOWN"
@@ -923,17 +1100,12 @@ def resolve_review_scope_for_custom_prompt(
     return f"{scope_header}\n\n{prompt_text}", {"mode": "custom_uncommitted", "dirty_count": len(dirty)}
 
 
-def add_worker_options(
-    p: argparse.ArgumentParser,
-    inherit_thread: bool = False,
-    allow_output_schema: bool = True,
-    allow_net_and_approval: bool = True,
-) -> None:
+def add_target_options(p: argparse.ArgumentParser, inherit_thread: bool = False) -> None:
     default_hint = " (default: inherited from the thread)." if inherit_thread else " (default: %(default)s)."
     p.add_argument(
         "--worker",
         default=None if inherit_thread else os.environ.get("CODEX_BRIDGE_WORKER", "astra-standard"),
-        help="Worker preset or custom 'model:tier'" + default_hint,
+        help="Worker preset (" + ", ".join(PRESETS) + ") or custom 'model:tier'" + default_hint,
     )
     p.add_argument(
         "--effort",
@@ -941,6 +1113,20 @@ def add_worker_options(
         choices=EFFORTS,
         help="Reasoning effort" + default_hint,
     )
+
+
+def add_worker_options(
+    p: argparse.ArgumentParser,
+    inherit_thread: bool = False,
+    allow_output_schema: bool = True,
+    allow_net_and_approval: bool = True,
+) -> None:
+    add_target_options(p, inherit_thread)
+    p.add_argument("--strict-model", action="store_true", help="Fail on a confirmed model mismatch.")
+    if not inherit_thread:
+        p.add_argument("--fallback-standard", action="store_true",
+                       help="Allow one Standard retry only if thread/start explicitly rejects Fast.")
+    default_hint = " (default: inherited from the thread)." if inherit_thread else " (default: %(default)s)."
     p.add_argument(
         "--dir",
         default=None if inherit_thread else ".",
@@ -1026,12 +1212,108 @@ def render_thread_transcript(thread: dict[str, Any], full: bool = False) -> str:
     return "\n".join(lines).strip()
 
 
+def fast_rejected(exc: RpcError) -> bool:
+    """Allow fallback only on an explicit rejection of the requested speed."""
+    if exc.method != "thread/start":
+        return False
+    message = str(exc.details.get("message", "")).lower()
+    if re.search(r"quota|limit|credits|balance|capacity|timeout|timed out|temporar|billing|auth|overloaded", message):
+        return False
+    tier = r"(?:service[ _-]?tier|speed|tier|mode)"
+    speed = r"""['"\x60]?(?:fast|priority)\b['"\x60]?"""
+    return bool(re.search(
+        rf"\b(?:unsupported|unavailable|invalid)\s+{tier}\s*[:=]?\s*{speed}|"
+        rf"\b(?:{tier}\s*[:=]?\s*{speed}|{speed}\s+{tier})\s+(?:is\s+)?"
+        r"(?:unsupported|unavailable|not (?:available|supported|enabled))\b",
+        message,
+    ))
+
+
+def start_new_thread(stack: contextlib.ExitStack, binary: str, args: argparse.Namespace,
+                     params: dict[str, Any], stdin_consumed: bool) -> tuple[AppServerClient, dict[str, Any], str | None]:
+    """Only this setup step can retry. It has no prompt and cannot submit a turn."""
+    fallback_reason = None
+    while True:
+        overrides = [
+            f'model={json.dumps(params["model"])}',
+            f'service_tier={json.dumps(params["serviceTier"])}',
+            f'model_reasoning_effort="{args.effort}"',
+        ]
+        if args.command == "review":
+            overrides.append(f'review_model={json.dumps(params["model"])}')
+        client = stack.enter_context(AppServerClient(
+            binary, config_overrides=overrides, approval_timeout=getattr(args, "approval_timeout", 180),
+            rpc_timeout=args.rpc_timeout, stdin_consumed=stdin_consumed,
+        ))
+        try:
+            return client, client.call("thread/start", params), fallback_reason
+        except RpcError as exc:
+            if not (args.fallback_standard and params["serviceTier"] in ("fast", "priority") and fast_rejected(exc)):
+                raise
+            client.close()
+            params = dict(params, serviceTier="default")
+            fallback_reason = "fast_tier_rejected"
+            print("Fast rejected at thread/start. Retrying once on Standard (--fallback-standard).",
+                  file=sys.stderr, flush=True)
+
+
+def routing_metadata(args: argparse.Namespace, thread: dict[str, Any], result: dict[str, Any],
+                     model: str | None, tier: str | None, fallback: str | None) -> dict[str, Any]:
+    """Keep request, thread configuration and runtime evidence separate."""
+    configured = thread.get("model")
+    expected = model or configured
+    reroutes = result.get("reroutes", [])
+    turn = result.get("turn_fields", {})
+    actual = turn.get("model") or (reroutes[-1]["toModel"] if reroutes else None)
+    # A resumed thread's saved configuration precedes any explicit turn overrides.
+    switching = args.command == "resume" and model is not None
+    mismatch = bool(expected and (
+        (not switching and configured and configured != expected)
+        or (actual and actual != expected)
+        or any(r["toModel"] != expected for r in reroutes)
+    ))
+    effort = turn.get("reasoningEffort")
+    speed = turn.get("serviceTier")
+    if not switching and not reroutes and not mismatch:
+        if args.command != "resume" or args.effort is None:
+            effort = effort or thread.get("reasoningEffort")
+        speed = speed or thread.get("serviceTier")
+    return {
+        "turn_id": result.get("turn_id"),
+        "requested": {"model": model, "service_tier": tier, "effort": args.effort},
+        "requested_model": model, "configured_model": configured or "unknown",
+        "actual_model": actual or "unknown", "model_mismatch": mismatch,
+        "requested_effort": args.effort, "effective_effort": effort or "unknown",
+        "requested_service_tier": tier, "effective_service_tier": speed or "unknown",
+        "rerouted": bool(reroutes), "reroutes": reroutes, "fallback_reason": fallback,
+    }
+
+
+def finish_turn(args: argparse.Namespace, meta: dict[str, Any], result: dict[str, Any]) -> int:
+    if args.strict_model and meta["model_mismatch"]:
+        meta["status"] = "failed"
+        meta["error"] = meta.get("error") or "Confirmed model mismatch (--strict-model)."
+        if args.command == "review":
+            meta["review_verdict"] = "ERROR"
+    return emit_result(meta, result["text"], args.out, fail_on_block=getattr(args, "fail_on_block", False))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="codex-bridge",
         description="Official Codex app-server JSON-RPC v2 bridge for swarm-gpt-bridge.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
+    for command, description in (
+        ("models", "List visible Codex models, efforts and speeds (JSON)."),
+        ("usage", "Show reported rate-limit windows and UTC resets (JSON)."),
+        ("doctor", "Check CLI, login and requested worker against the catalog without inference (JSON)."),
+    ):
+        diagnostic = sub.add_parser(command, help=description)
+        diagnostic.add_argument("--rpc-timeout", type=int, default=30, help="Seconds per control RPC.")
+        if command == "doctor":
+            add_target_options(diagnostic)
 
     p_ask = sub.add_parser("ask", help="Read-only codebase grounding or blind dual-track inquiry.")
     add_worker_options(p_ask)
@@ -1074,7 +1356,7 @@ def main() -> int:
     p_review.add_argument(
         "--fail-on-block",
         action="store_true",
-        help="Exit with code 2 when the review verdict is BLOCK (useful for automated CI/PR gates).",
+        help="Exit 2 on a completed BLOCK/UNKNOWN review. Execution failures exit 1.",
     )
 
     p_list = sub.add_parser("list", help="List historical Codex threads (paginated; supports --only-agy and worktree matching).")
@@ -1098,6 +1380,10 @@ def main() -> int:
     p_archive.add_argument("--thread-id", required=True, help="Thread UUID.")
 
     args = parser.parse_args()
+    if getattr(args, "effort", None) is not None and args.effort not in EFFORTS:
+        parser.error("Invalid CODEX_BRIDGE_EFFORT. Choose from " + ", ".join(EFFORTS))
+    if args.command in ("models", "usage", "doctor"):
+        return diagnostics(args)
     codex_bin = find_codex()
 
     if args.command == "list":
@@ -1182,19 +1468,11 @@ def main() -> int:
 
     # Execution commands: ask, work, resume, review
     worker_params: dict[str, str] = {}
-    config_overrides: list[str] = []
     if args.worker is None:
         worker_label, model, tier = "inherited", None, None
     else:
         worker_label, model, tier = resolve_worker(args.worker)
         worker_params = {"model": model, "serviceTier": tier}
-    # Resume must restore persisted settings before applying any model overrides.
-    if args.command != "resume":
-        config_overrides = [
-            f'model="{model}"',
-            f'service_tier="{tier}"',
-            f'model_reasoning_effort="{args.effort}"',
-        ]
 
     prompt_text, stdin_consumed = read_prompt(args.prompt, args.prompt_file)
     if args.command in ("ask", "work", "resume") and not prompt_text:
@@ -1228,47 +1506,50 @@ def main() -> int:
             review_target = {"type": "uncommittedChanges"}
             review_scope_meta = {"mode": "native_uncommittedChanges"}
 
-        config_overrides.append(f'review_model="{model}"')
-
     worktree_info: dict[str, Any] | None = None
     if args.command == "work" and args.worktree:
         worktree_info = create_isolated_worktree(cwd)
         cwd = Path(worktree_info["worktree_cwd"])
 
     try:
-        with AppServerClient(
-            codex_bin,
-            config_overrides=config_overrides,
-            approval_timeout=getattr(args, "approval_timeout", 180),
-            rpc_timeout=args.rpc_timeout,
-            stdin_consumed=stdin_consumed,
-        ) as client:
-            if args.command in ("ask", "work"):
-                assert prompt_text is not None
-                sandbox = "read-only" if args.command == "ask" else "workspace-write"
-                approval_policy = args.approval_policy or ("never" if args.command == "ask" else "on-request")
-                reviewer = args.approvals_reviewer or ("auto_review" if approval_policy != "never" else None)
-                network_on = not args.offline
-                if args.command == "ask":
-                    sandbox_policy: dict[str, Any] = {"type": "readOnly", "networkAccess": network_on}
-                else:
-                    sandbox_policy = {"type": "workspaceWrite", "networkAccess": network_on}
-                    if worktree_info and worktree_info["worktree_root"] != str(cwd):
-                        sandbox_policy["writableRoots"] = [worktree_info["worktree_root"]]
-
-                start_params: dict[str, Any] = {
-                    "threadSource": "user",
-                    "cwd": str(cwd),
-                    **worker_params,
-                    "sandbox": sandbox,
-                    "approvalPolicy": approval_policy,
-                    "ephemeral": False,
+        with contextlib.ExitStack() as stack:
+            if args.command != "resume":
+                writing = args.command == "work"
+                approval_policy = getattr(args, "approval_policy", None) or ("on-request" if writing else "never")
+                reviewer = getattr(args, "approvals_reviewer", None) or (
+                    "auto_review" if approval_policy != "never" else None
+                )
+                start_params = {
+                    "threadSource": "user", "cwd": str(cwd), **worker_params,
+                    "sandbox": "workspace-write" if writing else "read-only",
+                    "approvalPolicy": approval_policy, "ephemeral": False,
                 }
                 if reviewer:
                     start_params["approvalsReviewer"] = reviewer
-
-                t_res = client.call("thread/start", start_params)
+                client, t_res, fallback = start_new_thread(stack, codex_bin, args, start_params, stdin_consumed)
+                if fallback:
+                    worker_params["serviceTier"] = "default"
                 tid = t_res["thread"]["id"]
+                if args.strict_model and t_res.get("model") and t_res["model"] != model:
+                    if worktree_info:
+                        cleanup_unmodified_worktree(worktree_info)
+                    meta = {
+                        "command": args.command, "worker": worker_label, "thread_id": tid,
+                        **routing_metadata(args, t_res, {}, model, tier, fallback),
+                        "status": "failed", "error": "Configured model mismatch. No turn started.",
+                    }
+                    if args.command == "review":
+                        meta["review_verdict"] = "ERROR"
+                    return emit_result(meta, "", args.out)
+
+            if args.command in ("ask", "work"):
+                assert prompt_text is not None
+                sandbox_policy: dict[str, Any] = {
+                    "type": "workspaceWrite" if writing else "readOnly",
+                    "networkAccess": not args.offline,
+                }
+                if worktree_info and worktree_info["worktree_root"] != str(cwd):
+                    sandbox_policy["writableRoots"] = [worktree_info["worktree_root"]]
                 tname = format_thread_name(args.command, args.title, prompt_text)
                 client.call("thread/name/set", {"threadId": tid, "name": tname})
 
@@ -1294,10 +1575,10 @@ def main() -> int:
                     "command": args.command,
                     "worker": worker_label,
                     "model": t_res.get("model") or model,
-                    "service_tier": t_res.get("serviceTier") or tier,
+                    "service_tier": t_res.get("serviceTier") or worker_params["serviceTier"],
                     "effort": args.effort,
                     "approval_policy": t_res.get("approvalPolicy") or approval_policy,
-                    "requested": {"model": model, "service_tier": tier, "effort": args.effort},
+                    **routing_metadata(args, t_res, result, model, tier, fallback),
                     "effective": {
                         "model": t_res.get("model"),
                         "service_tier": t_res.get("serviceTier"),
@@ -1314,10 +1595,14 @@ def main() -> int:
                 }
                 if worktree_info:
                     meta["worktree"] = worktree_info
-                return emit_result(meta, result["text"], args.out)
+                return finish_turn(args, meta, result)
 
             if args.command == "resume":
                 assert prompt_text is not None
+                client = stack.enter_context(AppServerClient(
+                    codex_bin, approval_timeout=args.approval_timeout, rpc_timeout=args.rpc_timeout,
+                    stdin_consumed=stdin_consumed,
+                ))
                 resume_params: dict[str, Any] = {"threadId": args.thread_id}
                 if args.dir is not None:
                     resume_params["cwd"] = str(cwd)
@@ -1390,10 +1675,12 @@ def main() -> int:
                 turn_id = turn_res["turn"]["id"]
                 result = client.wait_for_turn_completion(tid, turn_id, is_review=False)
 
-                effective_model = turn_params.get("model", r_res.get("model"))
-                raw_tier = turn_params.get("serviceTier", r_res.get("serviceTier"))
-                effective_tier = "priority" if raw_tier == "fast" else raw_tier
-                effective_effort = turn_params.get("effort", r_res.get("reasoningEffort"))
+                routing = routing_metadata(args, r_res, result, model, tier, None)
+                effective_model = routing["actual_model"]
+                if effective_model == "unknown" and not model:
+                    effective_model = routing["configured_model"]
+                effective_tier = routing["effective_service_tier"]
+                effective_effort = routing["effective_effort"]
                 effective_sandbox = turn_params.get("sandboxPolicy", r_res.get("sandbox"))
                 effective_approval = turn_params.get("approvalPolicy", r_res.get("approvalPolicy"))
                 effective_reviewer = turn_params.get("approvalsReviewer", r_res.get("approvalsReviewer"))
@@ -1404,7 +1691,7 @@ def main() -> int:
                     "service_tier": effective_tier,
                     "effort": effective_effort,
                     "approval_policy": effective_approval,
-                    "requested": {"model": model, "service_tier": tier, "effort": args.effort},
+                    **routing,
                     "effective": {
                         "model": effective_model,
                         "service_tier": effective_tier,
@@ -1420,22 +1707,10 @@ def main() -> int:
                     "error": result["error"],
                     "usage": result["usage"],
                 }
-                return emit_result(meta, result["text"], args.out)
+                return finish_turn(args, meta, result)
 
             if args.command == "review":
                 assert review_target is not None
-                t_res = client.call(
-                    "thread/start",
-                    {
-                        "threadSource": "user",
-                        "cwd": str(cwd),
-                        **worker_params,
-                        "sandbox": "read-only",
-                        "approvalPolicy": "never",
-                        "ephemeral": False,
-                    },
-                )
-                tid = t_res["thread"]["id"]
                 default_label = (
                     f"base:{args.base}"
                     if args.base
@@ -1460,10 +1735,10 @@ def main() -> int:
                     "command": "review",
                     "worker": worker_label,
                     "model": model,
-                    "service_tier": t_res.get("serviceTier") or tier,
+                    "service_tier": t_res.get("serviceTier") or worker_params["serviceTier"],
                     "effort": args.effort,
                     "approval_policy": "never",
-                    "requested": {"model": model, "service_tier": tier, "effort": args.effort},
+                    **routing_metadata(args, t_res, result, model, tier, fallback),
                     "effective": {
                         "model": t_res.get("model"),
                         "service_tier": t_res.get("serviceTier"),
@@ -1479,7 +1754,7 @@ def main() -> int:
                     "error": result["error"],
                     "usage": result["usage"],
                 }
-                return emit_result(meta, result["text"], args.out, fail_on_block=args.fail_on_block)
+                return finish_turn(args, meta, result)
 
     except BaseException:
         if worktree_info:
